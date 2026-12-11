@@ -16,6 +16,7 @@ evidence must be a specific artefact, is what makes the output usable.
 from __future__ import annotations
 
 import logging
+import re
 from typing import List, Optional
 
 from pydantic import BaseModel, Field
@@ -81,7 +82,40 @@ RULES
 4. Rank by what would most change an investment decision. Severity 'high' means
    an unsatisfactory answer could justify passing.
 5. Do not invent risks the evidence does not support, and do not soften ones it does.
+6. That the material does NOT establish something (no IP, no proprietary data, no
+   network effects) is our own finding about the deck, not something the deck
+   states. Cite it as "(analyst inference)", never with a slide or page locator.
+   Use a slide or page locator only for what that slide or page actually says.
+7. Write money with a currency symbol and a K/M/B suffix, e.g. $210K, $3.0M.
 """
+
+#: An absence finding ("not established", "no evidence") followed or preceded by
+#: a deck locator such as "(deck p3/p8)" or "Slide 4". The deck cannot be the
+#: source of its own silence, so the locator is replaced.
+_ABSENCE_RE = re.compile(
+    r"\b(not established|not evidenced|no evidence|not stated|not disclosed in the material|"
+    r"absent|none (?:found|cited|shown)|not demonstrated)\b",
+    re.IGNORECASE,
+)
+_LOCATOR_RE = re.compile(
+    r"\s*[\(\[]?\b(?:per\s+|see\s+|from\s+)?(?:the\s+)?(?:deck\s*)?"
+    r"(?:p|pp|pg|page|pages|slide|slides|s)\.?\s?\d+(?:\s*(?:/|,|&|and|-)\s*"
+    r"(?:p|pp|pg|page|slide|s)?\.?\s?\d+)*[\)\]]?",
+    re.IGNORECASE,
+)
+
+
+def cite_absence(text: str) -> str:
+    """Re-attribute an absence finding from a deck locator to analyst inference."""
+    if not text or not _ABSENCE_RE.search(text) or not _LOCATOR_RE.search(text):
+        return text
+    stripped = _LOCATOR_RE.sub("", text).rstrip(" ;,")
+    if "analyst inference" in stripped.lower():
+        return stripped
+    if stripped.endswith("."):
+        return stripped[:-1] + " (analyst inference)."
+    return stripped + " (analyst inference)"
+
 
 
 def identify(
@@ -143,8 +177,8 @@ def identify(
             severity = "medium"
         concerns.append(
             InvestorConcern(
-                concern=item.concern.strip(),
-                current_risk=item.current_risk.strip(),
+                concern=cite_absence(item.concern.strip()),
+                current_risk=cite_absence(item.current_risk.strip()),
                 diligence_question=item.diligence_question.strip(),
                 evidence_needed=item.evidence_needed.strip(),
                 severity=severity,

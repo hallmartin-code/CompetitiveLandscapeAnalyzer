@@ -137,6 +137,9 @@ ASSESSMENT RULES
 - Distinguish a feature difference from a durable, defensible advantage.
   Being first, being faster, or having a better UI is rarely 'high'.
 - Treat incumbent distribution as a genuine competitor advantage.
+- When the material does not establish a dimension, say so as your own finding,
+  e.g. "Not established in the material (analyst inference)". Do not attach a
+  slide or page locator to an absence: the deck is not the source of its silence.
 """
 
 
@@ -203,6 +206,7 @@ def assess_dimensions(
 
     diagnostics.llm_calls += 1
 
+    from analysis.investor_risks import cite_absence
     from extraction.evidence import parse_evidence_type
 
     by_name = {d.lower(): d for d in ALL_DIMENSIONS}
@@ -223,7 +227,7 @@ def assess_dimensions(
             advantage=advantage,
             company_position=item.company_position or UNKNOWN,
             competitor_position=item.competitor_position or UNKNOWN,
-            evidence=item.evidence,
+            evidence=cite_absence(item.evidence),
             evidence_type=parse_evidence_type(item.evidence_type),
             confidence=item.confidence,
             sustainability=sustainability,

@@ -10,13 +10,19 @@ before the differentiation score, market map, whitespace and positioning are
 computed from it.
 
 That ordering is deliberate. Every downstream conclusion depends on the
-competitive set, so letting a human correct it after the fact would leave the
-score inconsistent with the competitors shown. Here, editing the set re-runs
-everything that depends on it.
+competitive set, so the score, market map, whitespace, watchlist and
+positioning are computed only after the analyst confirms it.
+
+The slow part of a run (reading the deck, discovering and researching
+competitors) happens in a background job (`jobs.py`), not in the script
+thread, so the page can be closed and reopened via its URL. In "email" mode
+the job runs end to end and emails the report, and nobody needs to wait.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import html as html_lib
 import hmac
 import logging
 import os
@@ -26,6 +32,7 @@ from typing import List, Optional
 
 import streamlit as st
 
+import jobs
 from config import Settings
 from ingestion.normalizer import SUPPORTED_DECK_SUFFIXES, SUPPORTED_DOC_SUFFIXES
 from models.schemas import (
@@ -41,7 +48,7 @@ logging.getLogger("httpx2").setLevel(logging.WARNING)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 st.set_page_config(
-    page_title="Deck to One-Pager — TEN Capital Network",
+    page_title="Competitive Landscape Analyzer — TEN Capital Network",
     page_icon=assets.page_icon(),
     layout="wide",
 )
@@ -56,6 +63,21 @@ SEVERITY_ICON = {"high": "🔴", "medium": "🟠", "low": "🟢"}
 
 def _card(html: str) -> None:
     st.markdown(f'<div class="tc-card">{html}</div>', unsafe_allow_html=True)
+
+
+def _md(text) -> str:
+    """Make model-written text safe for Streamlit markdown.
+
+    Streamlit renders `$...$` as LaTeX, so "$640K ... $590K" came out as
+    garbled italic maths and lone amounts lost their dollar sign. Escaping
+    every `$` keeps money as written.
+    """
+    return str(text if text is not None else "").replace("$", "\\$")
+
+
+def _html(text) -> str:
+    """Escape model-written text for an HTML block (no LaTeX, no injection)."""
+    return html_lib.escape(str(text if text is not None else "")).replace("$", "&#36;")
 
 
 def _accepted() -> tuple[list[str], str]:
@@ -89,12 +111,12 @@ def _require_access() -> None:
     """
     expected = os.getenv("APP_PASSWORD")
     if not expected:
-        # Deployed with no gate: say so once, visibly, rather than silently.
+        # Deployed with no gate: tell the operator in the server log. This is
+        # an operator concern, so it is not shown to the clients using the app.
         if os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("PORT"):
-            st.warning(
-                "This instance is publicly reachable and has no `APP_PASSWORD` set. "
-                "Anyone with the URL can run analyses against your Anthropic key.",
-                icon="🔓",
+            logging.getLogger(__name__).warning(
+                "Publicly reachable with no APP_PASSWORD set: anyone with the URL "
+                "can run analyses against this deployment's Anthropic key."
             )
         return
 
@@ -106,7 +128,7 @@ def _require_access() -> None:
         '<div class="tc-card">'
         + theme.hero(
             "Restricted",
-            'Deck Analyzer<span class="arrow">&rarr;</span>'
+            'Competitive Landscape Analyzer<span class="arrow">&rarr;</span>'
             '<span class="to">Sign in</span>',
             "This instance is password protected.",
         )
@@ -145,6 +167,14 @@ _state("deck_path", None)
 _state("support_paths", [])
 _state("excluded", set())
 _state("outputs", None)
+_state("job_id", None)
+_state("all_competitors", None)
+
+# Reattach to a run started earlier from this URL (tab closed and reopened).
+if st.session_state.job_id is None and st.query_params.get("job"):
+    if jobs.get(st.query_params.get("job")) is not None:
+        st.session_state.job_id = st.query_params.get("job")
+        st.session_state.stage = "running"
 
 
 def _persist(uploaded, suffix_ok: set) -> Optional[Path]:
@@ -205,8 +235,10 @@ with st.sidebar:
 
     st.divider()
     if st.button("Start over", use_container_width=True):
-        for key in ("stage", "analysis", "deck_path", "support_paths", "excluded", "outputs"):
+        for key in ("stage", "analysis", "deck_path", "support_paths", "excluded", "outputs",
+                    "job_id", "all_competitors", "delivery"):
             st.session_state.pop(key, None)
+        st.query_params.clear()
         st.rerun()
 
 
@@ -229,9 +261,11 @@ if st.session_state.stage == "input":
         theme.hero(
             "Competitive Landscape Analyzer",
             'Pitch Deck<span class="arrow">&rarr;</span>'
-            '<span class="to">Investor One&#8209;Pager</span>',
-            "Upload a pitch deck and get a polished single-page investor PDF, "
-            "analyzed and structured by Claude.",
+            '<span class="to">Competitive Landscape</span>',
+            "Upload a pitch deck. Claude identifies the company's competitors, lets you "
+            "confirm them, and returns a one-page competitive intelligence report: "
+            "differentiation score, positioning, competitive matrix, whitespace and "
+            "investor watchlist.",
         )
         + f'<div class="tc-lede" style="font-family:{theme.FONT_MONO};font-size:11.5px;'
         f'color:{theme.BRAND["ink_500"]};margin-top:14px;">{deck_hint}</div>'
@@ -311,12 +345,29 @@ if st.session_state.stage == "input":
         notes = st.text_area("Analyst notes", height=68)
 
     st.divider()
+    run_mode = st.radio(
+        "How do you want to run it?",
+        options=["review", "email"],
+        format_func=lambda m: (
+            "Review the competitors before the report is written (keep this page open)"
+            if m == "review"
+            else "Skip the review and email me the finished report (you can close this page)"
+        ),
+        index=0,
+        disabled=not settings.email_configured,
+        help="Email mode uses every competitor found and emails the PDF, Word and JSON "
+        "files when the run finishes"
+        + ("." if settings.email_configured else ". Email is not configured on this instance."),
+    )
+    if not settings.email_configured:
+        run_mode = "review"
+
     ready = deck is not None and consent_given
     if not consent_given:
         st.info("Confirm authorisation above to enable report generation.")
 
     if st.button(
-        "Generate one-pager PDF",
+        "Analyze competitive landscape",
         type="primary",
         disabled=not ready,
         use_container_width=True,
@@ -354,36 +405,80 @@ if st.session_state.stage == "input":
             source_urls=[u.strip() for u in (urls_raw or "").splitlines() if u.strip()],
         )
 
-        from pipeline import analyse
-
-        st.info(
-            "This takes roughly 6-10 minutes. Keep this tab open — the analysis "
-            "runs live and closing the tab abandons it.",
-            icon="⏱️",
-        )
-        bar = st.progress(0.0, text="Starting…")
-
-        def progress(i: int, n: int, label: str) -> None:
-            bar.progress(i / n, text=f"{label}  ·  step {i} of {n}")
-
-        with st.spinner("Running competitive analysis…"):
-            analysis = analyse(
-                deck_path,
-                user=user,
-                consent=consent,
-                supporting_paths=support_paths,
-                settings=settings,
-                progress=progress,
+        delivery_settings = settings
+        if run_mode == "email" and analyst_email and "@" in analyst_email:
+            # The analyst asked to be emailed: add them to the firm's copy.
+            delivery_settings = dataclasses.replace(
+                settings, email_to=list(settings.email_to) + [analyst_email.strip()]
             )
-        bar.empty()
 
-        st.session_state.analysis = analysis
+        job = jobs.start(
+            run_mode, deck_path, user, consent, support_paths, settings, delivery_settings
+        )
+        st.session_state.job_id = job.id
+        st.query_params["job"] = job.id
         st.session_state.deck_path = deck_path
         st.session_state.support_paths = support_paths
         st.session_state.settings = settings
         st.session_state.send_email = bool(send_email)
-        st.session_state.stage = "review"
+        st.session_state.stage = "running"
         st.rerun()
+
+
+# --------------------------------------------------------------------------
+# Stage 1b — running (polls the background job)
+# --------------------------------------------------------------------------
+
+
+@st.fragment(run_every=2)
+def _job_progress() -> None:
+    job = jobs.get(st.session_state.job_id)
+    if job is None:
+        st.warning("This run is no longer available (the server may have restarted).")
+        if st.button("Start a new analysis"):
+            st.session_state.stage = "input"
+            st.query_params.clear()
+            st.rerun()
+        return
+
+    if job.mode == "email":
+        st.info(
+            "Running in the background. You can close this page: the report is emailed "
+            "when it is ready. Keep it open to watch progress.",
+            icon="📧",
+        )
+    else:
+        st.info(
+            "Researching competitors. If you close this page, reopen this same link "
+            "to pick the run up at the competitor review.",
+            icon="⏱️",
+        )
+    st.progress(
+        min(job.step / max(job.total, 1), 1.0),
+        text=f"{job.label}  ·  step {min(job.step, job.total)} of {job.total}",
+    )
+
+    if job.status == "failed":
+        st.error(f"The analysis failed: {_md(job.error)}", icon="🚫")
+        return
+    if job.status != "done":
+        return
+
+    st.session_state.analysis = job.analysis
+    st.session_state.settings = job.settings or st.session_state.get("settings")
+    if job.mode == "email":
+        st.session_state.outputs = (job.pdf_path, job.json_path)
+        st.session_state.docx_path = job.docx_path
+        st.session_state.delivery = job.delivery
+        st.session_state.stage = "report"
+    else:
+        st.session_state.all_competitors = list(job.analysis.competitors)
+        st.session_state.stage = "review"
+    st.rerun()
+
+
+if st.session_state.stage == "running":
+    _job_progress()
 
 
 # --------------------------------------------------------------------------
@@ -395,7 +490,7 @@ def _render_diagnostics(analysis: CompetitiveAnalysis) -> None:
     d = analysis.diagnostics
     if d.errors:
         for e in d.errors:
-            st.error(e, icon="🚫")
+            st.error(_md(e), icon="🚫")
     if d.degraded:
         st.warning(
             "This run was **degraded**. The output is still produced, but read the "
@@ -405,11 +500,11 @@ def _render_diagnostics(analysis: CompetitiveAnalysis) -> None:
     if d.warnings:
         with st.expander(f"Warnings ({len(d.warnings)})"):
             for w in d.warnings:
-                st.markdown(f"- {w}")
+                st.markdown(f"- {_md(w)}")
     if d.info:
         with st.expander(f"Run notes ({len(d.info)})"):
             for n in d.info:
-                st.markdown(f"- {n}")
+                st.markdown(f"- {_md(n)}")
 
 
 if st.session_state.stage == "review":
@@ -450,18 +545,19 @@ if st.session_state.stage == "review":
     if p.extraction_notes:
         with st.expander(f"Analyst notes from extraction ({len(p.extraction_notes)})"):
             for note in p.extraction_notes:
-                st.markdown(f"- {note}")
+                st.markdown(f"- {_md(note)}")
 
     st.divider()
     st.markdown("### Competitors identified")
     st.caption(
         "Deselect anything that does not genuinely compete for the same customer, "
         "workflow or budget. The score, market map, whitespace and positioning are "
-        "recomputed from whatever you keep."
+        "computed from whatever you keep."
     )
 
     excluded: set = st.session_state.excluded
-    for c in analysis.competitors:
+    candidates = st.session_state.get("all_competitors") or analysis.competitors
+    for c in candidates:
         cols = st.columns([0.06, 0.94])
         with cols[0]:
             keep = st.checkbox(
@@ -470,15 +566,28 @@ if st.session_state.stage == "review":
             )
         with cols[1]:
             threat = SEVERITY_ICON.get(c.threat_level.value, "")
-            deck_tag = " · named in deck" if c.named_in_deck else ""
+            if c.named_in_deck:
+                deck_tag = " · named in deck"
+            elif c.deck_category_match:
+                deck_tag = " · matches a deck category"
+            else:
+                deck_tag = ""
             st.markdown(
-                f"**{c.name}** — {CATEGORY_LABEL[c.category]} {threat} "
+                f"**{_md(c.name)}** — {CATEGORY_LABEL[c.category]} {threat} "
                 f"`{c.threat_level.value}`{deck_tag}"
             )
+            facts = [
+                f"{label}: {_md(value)}"
+                for label, value in (
+                    ("Funding", c.funding_raised), ("HQ", c.headquarters),
+                    ("Pricing", c.pricing),
+                )
+                if value and value not in {"Unknown", "Not publicly disclosed"}
+            ]
             st.caption(
-                f"{c.primary_use_case[:200]}  \n"
-                f"Funding: {c.funding_raised} · HQ: {c.headquarters} · "
-                f"Pricing: {c.pricing} · Confidence: {c.confidence:.2f}"
+                (f"_{_md(c.detail)}_  \n" if c.detail else "")
+                + f"{_md(c.primary_use_case[:200])}  \n"
+                + " · ".join(facts + [f"Confidence: {c.confidence:.2f}"])
             )
         if keep:
             excluded.discard(c.name)
@@ -486,79 +595,45 @@ if st.session_state.stage == "review":
             excluded.add(c.name)
     st.session_state.excluded = excluded
 
-    kept = [c for c in analysis.competitors if c.name not in excluded]
-    st.info(f"{len(kept)} of {len(analysis.competitors)} competitors selected.")
+    kept = [c for c in candidates if c.name not in excluded]
+    st.info(f"{len(kept)} of {len(candidates)} competitors selected.")
 
     st.divider()
-    c1, c2 = st.columns([1, 1])
-    with c1:
-        recompute = st.button(
-            "Recompute analysis with selected competitors",
-            use_container_width=True,
-            disabled=not excluded,
-            help="Only needed if you changed the selection.",
-        )
-    with c2:
-        proceed = st.button("Produce report", type="primary", use_container_width=True)
+    if st.button("Produce report", type="primary", use_container_width=True,
+                 disabled=not kept):
+        from pipeline import assess, deliver, render, render_docx
 
-    if recompute or proceed:
         if excluded:
-            from analysis import differentiation, investor_risks
-            from analysis import market_map as market_map_module
-            from analysis import positioning as positioning_module
-            from analysis import whitespace as whitespace_module
-            from llm.client import LLMClient
-
-            client = LLMClient(settings)
-            d = analysis.diagnostics
-            d.note(
+            analysis.diagnostics.note(
                 f"Analyst excluded {len(excluded)} competitor(s): "
                 + ", ".join(sorted(excluded))
             )
-            analysis.competitors = kept
+        analysis.competitors = kept
 
-            with st.spinner("Recomputing from the edited competitor set…"):
-                analysis.dimensions, assessment = differentiation.assess_dimensions(
-                    analysis.profile, kept, client, d
-                )
-                analysis.score = differentiation.compute_score(
-                    analysis.dimensions, analysis.profile, kept, d, settings
-                )
-                analysis.assessment = assessment or analysis.score.explanation
-                analysis.market_map = market_map_module.build(
-                    analysis.profile, kept, client, d
-                )
-                analysis.whitespace = whitespace_module.analyse(
-                    analysis.profile, kept, client, d, settings
-                )
-                analysis.concerns = investor_risks.identify(
-                    analysis.profile, kept, analysis.dimensions, analysis.score,
-                    client, d, settings,
-                )
-                analysis.positioning = positioning_module.recommend(
-                    analysis.profile, kept, analysis.dimensions, analysis.score, client, d
-                )
-            st.session_state.excluded = set()
+        bar = st.progress(0.0, text="Assessing the competitive position…")
 
-        if proceed or excluded:
-            from pipeline import render
+        def progress(i: int, n: int, label: str) -> None:
+            bar.progress(i / n, text=f"{label}  ·  step {i} of {n}")
 
-            with st.spinner("Rendering the one-page report…"):
-                pdf_path, json_path = render(analysis, settings=settings)
-            st.session_state.outputs = (pdf_path, json_path)
-            st.session_state.analysis = analysis
+        assess(analysis, settings=settings, progress=progress, step_offset=0, total=6)
+        bar.progress(1.0, text="Rendering the report…")
+        pdf_path, json_path = render(analysis, settings=settings)
+        docx_path = render_docx(analysis, pdf_path)
+        bar.empty()
+        st.session_state.outputs = (pdf_path, json_path)
+        st.session_state.docx_path = docx_path
+        st.session_state.analysis = analysis
 
-            # Deliver once, on the way to the report -- not on every recompute.
-            if proceed and st.session_state.get("send_email"):
-                from pipeline import deliver
+        # Deliver once, on the way to the report.
+        if st.session_state.get("send_email"):
+            with st.spinner("Emailing the report…"):
+                sent, message = deliver(
+                    analysis, pdf_path, json_path, settings, docx_path=docx_path
+                )
+            st.session_state.delivery = (sent, message)
 
-                with st.spinner("Emailing the report…"):
-                    sent, message = deliver(analysis, pdf_path, json_path, settings)
-                st.session_state.delivery = (sent, message)
-
-            if proceed:
-                st.session_state.stage = "report"
-            st.rerun()
+        st.session_state.stage = "report"
+        st.rerun()
 
 
 # --------------------------------------------------------------------------
@@ -576,9 +651,9 @@ if st.session_state.stage == "report":
     _card(
         theme.score_block(score.total, score.band, score.confidence)
         + f'<p class="tc-lede" style="margin-top:14px;">'
-        f'{analysis.assessment or score.explanation}</p>'
+        f'{_html(analysis.assessment or score.explanation)}</p>'
         + theme.positioning_block(
-            analysis.positioning.recommended or "Not established."
+            _html(analysis.positioning.recommended or "Not established.")
         )
     )
 
@@ -586,9 +661,9 @@ if st.session_state.stage == "report":
     c1.metric("Competitors", len(analysis.competitors))
     c2.metric("Model calls", analysis.diagnostics.llm_calls)
     c3.metric("Positioning", f"{analysis.positioning.word_count} words")
-    st.caption(score.explanation)
+    st.caption(_md(score.explanation))
     if analysis.positioning.competitive_narrative:
-        st.caption(f"**Narrative:** {analysis.positioning.competitive_narrative}")
+        st.caption(f"**Narrative:** {_md(analysis.positioning.competitive_narrative)}")
 
 
     c1, c2 = st.columns(2)
@@ -596,18 +671,19 @@ if st.session_state.stage == "report":
         if analysis.positioning.proof_points_required:
             st.markdown("**Proof points required**")
             for x in analysis.positioning.proof_points_required:
-                st.markdown(f"- {x}")
+                st.markdown(f"- {_md(x)}")
     with c2:
         if analysis.positioning.claims_to_avoid:
             st.markdown("**Claims to avoid**")
             for x in analysis.positioning.claims_to_avoid:
-                st.markdown(f"- {x}")
+                st.markdown(f"- {_md(x)}")
 
     st.markdown("### Competitive matrix")
     st.dataframe(
         [
             {
                 "Company": r.company,
+                "Detail": r.detail,
                 "Customer": r.customer,
                 "Product / approach": r.product,
                 "Pricing": r.pricing,
@@ -620,32 +696,37 @@ if st.session_state.stage == "report":
         ],
         use_container_width=True,
         hide_index=True,
+        column_config={
+            "Company": st.column_config.TextColumn(width="medium"),
+            "Detail": st.column_config.TextColumn(width="medium"),
+        },
     )
 
     c1, c2 = st.columns(2)
     with c1:
         st.markdown("### Whitespace")
         for w in analysis.whitespace:
-            st.markdown(f"**{w.opportunity}** · `{w.difficulty}`")
-            st.caption(f"{w.investor_relevance}  \n_Evidence:_ {w.evidence}")
+            st.markdown(f"**{_md(w.opportunity)}** · `{w.difficulty}`")
+            st.caption(f"{_md(w.investor_relevance)}  \n_Evidence:_ {_md(w.evidence)}")
     with c2:
         st.markdown("### Investor watchlist")
         for c in analysis.concerns:
-            st.markdown(f"{SEVERITY_ICON.get(c.severity,'')} **{c.concern}**")
+            st.markdown(f"{SEVERITY_ICON.get(c.severity,'')} **{_md(c.concern)}**")
             st.caption(
-                f"**Risk:** {c.current_risk}  \n"
-                f"**Ask:** {c.diligence_question}  \n"
-                f"**Needs:** {c.evidence_needed}"
+                f"**Risk:** {_md(c.current_risk)}  \n"
+                f"**Ask:** {_md(c.diligence_question)}  \n"
+                f"**Needs:** {_md(c.evidence_needed)}"
             )
 
     delivery = st.session_state.get("delivery")
     if delivery:
         sent, message = delivery
-        (st.success if sent else st.warning)(message, icon="📧" if sent else "⚠️")
+        (st.success if sent else st.warning)(_md(message), icon="📧" if sent else "⚠️")
 
     st.divider()
     st.markdown("### Deliverables")
-    c1, c2, c3, c4 = st.columns(4)
+    docx_path = st.session_state.get("docx_path")
+    c1, c2, c3, c4, c5 = st.columns(5)
     with c1:
         st.download_button(
             "Download one-page PDF",
@@ -656,6 +737,17 @@ if st.session_state.stage == "report":
             use_container_width=True,
         )
     with c2:
+        if docx_path and Path(docx_path).exists():
+            st.download_button(
+                "Download Word (editable)",
+                data=Path(docx_path).read_bytes(),
+                file_name=Path(docx_path).name,
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                use_container_width=True,
+            )
+        else:
+            st.button("Word (unavailable)", disabled=True, use_container_width=True)
+    with c3:
         st.download_button(
             "Download JSON record",
             data=Path(json_path).read_bytes(),
@@ -663,7 +755,7 @@ if st.session_state.stage == "report":
             mime="application/json",
             use_container_width=True,
         )
-    with c3:
+    with c4:
         # Resend on demand: useful when the automatic send failed, or when the
         # analyst suppressed it and then changed their mind.
         label = "Email report" if not delivery else "Email again"
@@ -674,22 +766,24 @@ if st.session_state.stage == "report":
         ):
             from pipeline import deliver as deliver_report
 
-            sent, message = deliver_report(analysis, pdf_path, json_path, settings)
+            sent, message = deliver_report(
+                analysis, pdf_path, json_path, settings, docx_path=docx_path
+            )
             st.session_state.delivery = (sent, message)
-            (st.success if sent else st.error)(message)
-    with c4:
+            (st.success if sent else st.error)(_md(message))
+    with c5:
         if analysis.consent.external_transmission_permitted:
             if st.button("Send to CRM", use_container_width=True):
                 from reporting.record import transmit
 
                 sent, message = transmit(analysis, settings)
-                (st.success if sent else st.error)(message)
+                (st.success if sent else st.error)(_md(message))
         else:
             st.button(
                 "Send to CRM (not authorised)", disabled=True, use_container_width=True
             )
 
-    if st.button("← Back to competitor selection"):
+    if st.session_state.get("all_competitors") and st.button("← Back to competitor selection"):
         st.session_state.stage = "review"
         st.rerun()
 

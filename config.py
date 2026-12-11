@@ -89,10 +89,23 @@ class Settings:
     # --- Model configuration -------------------------------------------------
     # Default to the most capable model: this is diligence output that an
     # investor may act on, so analytical quality outranks per-run cost.
-    model: str = field(default_factory=lambda: os.getenv("CI_MODEL", "claude-opus-5"))
+    model: str = field(default_factory=lambda: os.getenv("CI_MODEL", "claude-opus-5-5"))
     #: Effort trades thoroughness against tokens. `high` is the sweet spot for
     #: this workload; raise to `xhigh` for unusually complex decks.
     effort: str = field(default_factory=lambda: os.getenv("CI_EFFORT", "high"))
+    #: Effort for the fact-gathering call (competitor enrichment), which is
+    #: mostly web searching rather than judgement. Lower effort here is the
+    #: main latency saving before the competitor review step.
+    research_effort: str = field(
+        default_factory=lambda: os.getenv("CI_RESEARCH_EFFORT", "medium")
+    )
+    #: Competitors per enrichment call. Batches run in parallel, so smaller
+    #: batches finish sooner; each batch is one model call.
+    enrichment_batch_size: int = field(
+        default_factory=lambda: _env_int("CI_ENRICHMENT_BATCH", 4)
+    )
+    #: Upper bound on model calls in flight at once for one run.
+    max_parallel_calls: int = field(default_factory=lambda: _env_int("CI_MAX_PARALLEL", 4))
     max_tokens: int = field(default_factory=lambda: _env_int("CI_MAX_TOKENS", 32000))
     #: Seconds. Analysis calls think for a while; the SDK default is 10 min.
     request_timeout: float = field(

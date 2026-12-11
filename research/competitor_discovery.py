@@ -19,7 +19,8 @@ Discovery is separated from enrichment (`competitor_enrichment.py`) so that
 from __future__ import annotations
 
 import logging
-from typing import List, Optional
+import re
+from typing import List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -45,7 +46,16 @@ logger = logging.getLogger(__name__)
 
 
 class DiscoveredCompetitor(BaseModel):
-    name: str = Field(description="Company or alternative name. For substitutes, name the workflow.")
+    name: str = Field(
+        description="Short name, at most 5 words and no parentheses: the company, or for a "
+        "category or substitute a short label such as 'Local ag retailers'. Put examples "
+        "and qualifiers in `detail`, not here."
+    )
+    detail: str = Field(
+        default="",
+        description="Examples or qualifier for the name, e.g. 'Nutrien Ag Solutions, Helena "
+        "Agri-Enterprises'. Empty if the name needs none.",
+    )
     category: str = Field(description="One of: direct, indirect, incumbent, emerging, substitute.")
     why_competes: str = Field(
         description="The specific customer, workflow or budget contested. One sentence."
@@ -65,7 +75,11 @@ class DiscoveredCompetitor(BaseModel):
         description="0.0-1.0: how directly they contest the same customer and budget."
     )
     confidence: float = Field(description="0.0-1.0 confidence that this is a real, relevant competitor.")
-    named_in_deck: bool = Field(description="True only if the source material names them.")
+    named_in_deck: bool = Field(
+        description="True only if the deck text names this specific company by name. A deck "
+        "that lists only a category of competitor (e.g. 'farm management software') does "
+        "NOT name the companies in that category: use false."
+    )
     source: str = Field(
         description="'Slide N' if from the deck, a URL if from research, else 'market knowledge'."
     )
@@ -221,6 +235,7 @@ def _to_competitor(d: DiscoveredCompetitor) -> Competitor:
         threat = ThreatLevel.MEDIUM
 
     url = d.source if d.source.startswith("http") else None
+    name, detail = split_name(d.name, d.detail)
     evidence = build_evidence(
         locator=d.source if not url else None,
         source_type="pitch_deck" if d.named_in_deck else ("public_source" if url else "analyst_inference"),
@@ -229,7 +244,8 @@ def _to_competitor(d: DiscoveredCompetitor) -> Competitor:
     )
 
     return Competitor(
-        name=d.name.strip(),
+        name=name,
+        detail=detail,
         website=url,
         category=category,
         target_customer=d.target_customer or UNKNOWN,
@@ -249,6 +265,96 @@ def _to_competitor(d: DiscoveredCompetitor) -> Competitor:
         sources=[evidence],
         named_in_deck=d.named_in_deck,
     )
+
+
+#: Longest name a matrix cell shows without truncating.
+_MAX_NAME_CHARS = 40
+
+
+def split_name(name: str, detail: str = "") -> Tuple[str, str]:
+    """Return (short name, detail).
+
+    The model is asked for a short name, but long descriptive names such as
+    "Local ag retailer / co-op agronomist (Nutrien Ag Solutions, Helena ...)"
+    still arrive. The bracketed part and anything past the first separator
+    move to `detail` so the name fits a table cell and nothing is lost.
+    """
+    name = " ".join((name or "").split())
+    detail = " ".join((detail or "").split())
+    extra: List[str] = []
+
+    if "(" in name:
+        head, _, tail = name.partition("(")
+        extra.append(tail.rstrip(") ").strip())
+        name = head.strip()
+    if len(name) > _MAX_NAME_CHARS:
+        for sep in (" / ", " — ", " - ", ": ", ", "):
+            if sep in name:
+                head, _, tail = name.partition(sep)
+                if len(head) >= 4:
+                    extra.insert(0, tail.strip())
+                    name = head.strip()
+                    break
+    if len(name) > _MAX_NAME_CHARS:
+        cut = name[:_MAX_NAME_CHARS].rsplit(" ", 1)[0]
+        extra.insert(0, name[len(cut):].strip())
+        name = cut
+    extra = [e for e in extra if e and e.lower() not in detail.lower()]
+    if extra:
+        detail = "; ".join(extra + ([detail] if detail else []))
+    return name or "Unnamed competitor", detail
+
+
+def verify_deck_mentions(
+    competitors: List[Competitor], deck_text: str, diagnostics: RunDiagnostics
+) -> None:
+    """Keep `named_in_deck` only where the deck text actually contains the name.
+
+    The model marks a competitor as named in the deck when the deck lists the
+    category it belongs to. That is a different and weaker statement, so an
+    unconfirmed flag is downgraded to `deck_category_match`, and its evidence
+    stops claiming the deck as its source.
+    """
+    from models.schemas import SourceType
+
+    text = " ".join((deck_text or "").lower().split())
+    downgraded: List[str] = []
+    for c in competitors:
+        if not c.named_in_deck:
+            continue
+        if _name_in_text(c.name, text):
+            continue
+        c.named_in_deck = False
+        c.deck_category_match = True
+        for ev in c.sources:
+            if ev.source_type is SourceType.PITCH_DECK:
+                ev.source_type = SourceType.ANALYST_INFERENCE
+        downgraded.append(c.name)
+    if downgraded:
+        diagnostics.note(
+            "Not named in the deck, but in a competitor category the deck lists: "
+            + ", ".join(downgraded[:8])
+        )
+
+
+def _name_in_text(name: str, text: str) -> bool:
+    """True when the competitor's name, or its leading proper noun, is in the text."""
+
+    def found(phrase: str) -> bool:
+        phrase = " ".join(phrase.lower().split())
+        return len(phrase) >= 3 and bool(
+            re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", text)
+        )
+
+    if found(name):
+        return True
+    # "John Deere Operations Center" counts as named if the deck says "John
+    # Deere". Only capitalised words qualify, so a category label such as
+    # "Local ag retailers" cannot match a deck's category text.
+    words = name.split()
+    if len(words) >= 3 and all(w[:1].isupper() for w in words[:2]):
+        return found(" ".join(words[:2]))
+    return False
 
 
 def _from_deck_only(profile: CompanyProfile, diagnostics: RunDiagnostics) -> List[Competitor]:

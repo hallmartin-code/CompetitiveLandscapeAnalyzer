@@ -187,6 +187,7 @@ def test_python_version_is_pinned_and_supported():
 #: Import name -> distribution name, where they differ.
 _IMPORT_TO_PACKAGE = {
     "pptx": "python-pptx",
+    "docx": "python-docx",
     "dotenv": "python-dotenv",
     "PIL": "pillow",
     "httpx2": "anthropic",      # pulled in by the SDK

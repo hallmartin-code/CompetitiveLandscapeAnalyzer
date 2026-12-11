@@ -26,6 +26,7 @@ never left with a blank report and never presents a degraded run as a full one.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Optional, Tuple, Type, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -128,8 +129,10 @@ class LLMClient:
         self.calls = 0
         self.input_tokens = 0
         self.output_tokens = 0
-        #: URLs consulted by the most recent web-search-enabled call.
-        self.last_search_urls: list = []
+        #: Stages run in parallel threads, so counters are updated under a lock
+        #: and per-call state (search URLs) is kept per thread.
+        self._lock = threading.Lock()
+        self._local = threading.local()
         #: Allowlisted domains the search tool refused (crawler-blocked).
         self.blocked_domains: list = []
 
@@ -159,6 +162,11 @@ class LLMClient:
     # -- capability -------------------------------------------------------
 
     @property
+    def last_search_urls(self) -> list:
+        """URLs consulted by this thread's most recent web-search call."""
+        return getattr(self._local, "search_urls", [])
+
+    @property
     def available(self) -> bool:
         return self._client is not None
 
@@ -179,6 +187,7 @@ class LLMClient:
         web_search: bool = False,
         allowed_domains: Optional[list] = None,
         max_searches: int = 6,
+        effort: Optional[str] = None,
     ) -> Tuple[Optional[T], Optional[str]]:
         """Run one grounded, schema-validated model call.
 
@@ -186,6 +195,10 @@ class LLMClient:
         restricted to `allowed_domains`. Callers must only do so once consent
         and the operator allowlist have both been checked -- this method does
         not decide policy, `research/source_manager.py` does.
+
+        `effort` overrides the run's effort for this call only. Fact-gathering
+        calls whose work is mostly searching use a lower effort than the
+        analytical calls, which cuts their latency without touching judgement.
 
         Returns `(parsed, None)` on success or `(None, reason)` on any failure.
         Never raises: an analysis run degrades, it does not crash.
@@ -212,7 +225,7 @@ class LLMClient:
         tools: list[dict] = []
         if web_search:
             tool: dict = {
-                "type": "web_search_20260209",
+                "type": "web_search_20260318",
                 "name": "web_search",
                 "max_uses": max_searches,
             }
@@ -230,7 +243,7 @@ class LLMClient:
                 messages=[{"role": "user", "content": user_prompt}],
                 # Adaptive thinking: the model decides how much to reason.
                 thinking={"type": "adaptive"},
-                output_config={"effort": self.settings.effort},
+                output_config={"effort": effort or self.settings.effort},
                 output_format=output_model,
                 **({"tools": tools} if tools else {}),
             ) as stream:
@@ -256,7 +269,8 @@ class LLMClient:
                     logger.warning(
                         "%s: retrying without crawler-blocked domains: %s", label, blocked
                     )
-                    self.blocked_domains = sorted(set(self.blocked_domains) | set(blocked))
+                    with self._lock:
+                        self.blocked_domains = sorted(set(self.blocked_domains) | set(blocked))
                     return self.structured(
                         user_prompt,
                         output_model,
@@ -266,6 +280,7 @@ class LLMClient:
                         web_search=web_search,
                         allowed_domains=remaining,
                         max_searches=max_searches,
+                        effort=effort,
                     )
             return None, f"[{label}] The model rejected the request: {exc}"
         except anthropic.APIStatusError as exc:
@@ -276,12 +291,13 @@ class LLMClient:
             logger.exception("Unexpected LLM failure in %s", label)
             return None, f"[{label}] Unexpected model failure: {exc.__class__.__name__}: {exc}"
 
-        self.calls += 1
-        self.last_search_urls = _collect_search_urls(message)
+        self._local.search_urls = _collect_search_urls(message)
         usage = getattr(message, "usage", None)
-        if usage is not None:
-            self.input_tokens += getattr(usage, "input_tokens", 0) or 0
-            self.output_tokens += getattr(usage, "output_tokens", 0) or 0
+        with self._lock:
+            self.calls += 1
+            if usage is not None:
+                self.input_tokens += getattr(usage, "input_tokens", 0) or 0
+                self.output_tokens += getattr(usage, "output_tokens", 0) or 0
 
         # Safety classifiers can decline a request with HTTP 200.
         if getattr(message, "stop_reason", None) == "refusal":

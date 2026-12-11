@@ -9,6 +9,7 @@ payload the app *would* send, which is where the interesting mistakes live.
 from __future__ import annotations
 
 import base64
+import importlib.util
 
 from config import Settings
 from notifications.email_sender import (
@@ -51,7 +52,8 @@ def _capture(monkeypatch, response=None):
         return response or _Response()
 
     monkeypatch.setattr("httpx2.post", fake_post, raising=False)
-    monkeypatch.setattr("httpx.post", fake_post, raising=False)
+    if importlib.util.find_spec("httpx"):  # legacy fallback; absent with anthropic 1.x
+        monkeypatch.setattr("httpx.post", fake_post, raising=False)
     return captured
 
 
@@ -257,7 +259,8 @@ def test_network_failure_is_reported_not_raised(analysis, tmp_path, monkeypatch)
         raise ConnectionError("dns failure")
 
     monkeypatch.setattr("httpx2.post", explode, raising=False)
-    monkeypatch.setattr("httpx.post", explode, raising=False)
+    if importlib.util.find_spec("httpx"):  # legacy fallback; absent with anthropic 1.x
+        monkeypatch.setattr("httpx.post", explode, raising=False)
 
     sent, message = send_report(analysis, settings=_configured(tmp_path))
     assert sent is False

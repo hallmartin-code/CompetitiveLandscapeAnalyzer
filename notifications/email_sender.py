@@ -327,6 +327,7 @@ def build_payload(
     json_path: Optional[Path],
     settings: Settings,
     subject_prefix: str = "",
+    docx_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Assemble the Resend request body. Pure: no I/O beyond reading attachments."""
     payload: Dict[str, Any] = {
@@ -348,6 +349,10 @@ def build_payload(
         item = _attachment(Path(json_path))
         if item:
             attachments.append(item)
+    if docx_path:
+        item = _attachment(Path(docx_path))
+        if item:
+            attachments.append(item)
     if attachments:
         payload["attachments"] = attachments
     return payload
@@ -360,6 +365,7 @@ def send_report(
     settings: Optional[Settings] = None,
     diagnostics: Optional[RunDiagnostics] = None,
     subject_prefix: str = "",
+    docx_path: Optional[Path] = None,
 ) -> Tuple[bool, str]:
     """Email the completed analysis. Returns `(sent, message)`; never raises."""
     settings = settings or default_settings
@@ -378,7 +384,9 @@ def send_report(
         except ImportError:  # pragma: no cover
             import httpx  # type: ignore
 
-        payload = build_payload(analysis, pdf_path, json_path, settings, subject_prefix)
+        payload = build_payload(
+            analysis, pdf_path, json_path, settings, subject_prefix, docx_path=docx_path
+        )
         response = httpx.post(
             RESEND_ENDPOINT,
             json=payload,

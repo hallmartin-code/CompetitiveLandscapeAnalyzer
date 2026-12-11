@@ -401,6 +401,9 @@ class Competitor(BaseModel):
     """
 
     name: str
+    #: Qualifier or examples kept out of `name` so the name stays short enough
+    #: for a table cell, e.g. "Nutrien Ag Solutions, Helena Agri-Enterprises".
+    detail: str = ""
     website: Optional[str] = None
     category: CompetitorCategory = CompetitorCategory.DIRECT
     headquarters: str = UNKNOWN
@@ -430,7 +433,11 @@ class Competitor(BaseModel):
     relevance: float = 0.5            # how much this competes for the same budget
     confidence: float = 0.4           # data quality for this record
     sources: List[Evidence] = Field(default_factory=list)
+    #: True only when the deck text itself contains this competitor's name.
     named_in_deck: bool = False
+    #: The deck lists a category of competitor that this one belongs to, but
+    #: does not name it. Distinct from `named_in_deck` on purpose.
+    deck_category_match: bool = False
 
     @field_validator("relevance", "confidence")
     @classmethod
@@ -557,6 +564,7 @@ class Positioning(BaseModel):
 
 class MatrixRow(BaseModel):
     company: str
+    detail: str = ""
     customer: str = UNKNOWN
     product: str = UNKNOWN
     pricing: str = NOT_DISCLOSED

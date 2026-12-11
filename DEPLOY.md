@@ -16,7 +16,7 @@ no code change, no redeploy.
 
 **Set a spend limit.** Console → Settings → Limits. A deployed URL with a live
 key behind it can spend money without you watching. A full analysis is roughly
-50–60k tokens (about **$1 per report** on `claude-opus-5`).
+50–60k tokens (about **$1 per report** on `claude-opus-5-5`).
 
 **Never commit `.env`.** It is gitignored, and `tests/test_deployment.py`
 fails the build if an `sk-ant-…` key appears in any committed file.
@@ -28,7 +28,7 @@ fails the build if an `sk-ant-…` key appears in any committed file.
 ```bash
 git init                      # if this is not already a repo
 git add .
-git commit -m "Competitive intelligence one-pager generator"
+git commit -m "Competitive Landscape Analyzer"
 git branch -M main
 git remote add origin https://github.com/<you>/<repo>.git
 git push -u origin main
@@ -57,7 +57,7 @@ Service → **Variables** → **Raw Editor**, then paste:
 ```
 ANTHROPIC_API_KEY=<paste-your-fresh-anthropic-key>
 APP_PASSWORD=choose-a-strong-password
-CI_MODEL=claude-opus-5
+CI_MODEL=claude-opus-5-5
 CI_EFFORT=high
 CI_RESEARCH_ENABLED=true
 CI_MATRIX_ROWS=6
@@ -71,8 +71,8 @@ EMAIL_FROM=TEN Capital Decision Intelligence <reports@tencapital.group>
 | Variable | Required | Notes |
 | --- | :---: | --- |
 | `ANTHROPIC_API_KEY` | **yes** | Without it the app runs in heuristic mode and every report is stamped `DEGRADED RUN` |
-| `APP_PASSWORD` | strongly advised | Gates the UI. Unset, the app displays a visible warning that anyone with the URL can spend your credits |
-| `CI_MODEL` | no | `claude-opus-5` default. `claude-sonnet-5` is roughly 2.5× cheaper and noticeably faster |
+| `APP_PASSWORD` | strongly advised | Gates the UI. Unset, anyone with the URL can spend your credits; the app logs a warning to the server log (it is not shown to visitors) |
+| `CI_MODEL` | no | `claude-opus-5-5` default. `claude-sonnet-5-5` is roughly 2× cheaper and noticeably faster |
 | `CI_EFFORT` | no | `high` default. `medium` cuts run time and cost with modest quality loss |
 | `CI_RESEARCH_ENABLED` | no | `true` default. Per-run user consent is still required in the UI |
 | `TEN_CRM_ENDPOINT` | no | Leave unset unless you want the CRM push button to work |
@@ -110,13 +110,19 @@ Open it, enter your `APP_PASSWORD`, and run a deck.
 
 ## Expected behaviour
 
-**A full run takes 6–10 minutes** at `claude-opus-5` / `high`. That is normal:
-the pipeline makes 8 model calls, several of which perform live web research.
-The progress bar names the current stage throughout. Streamlit holds the
-websocket open, so the browser tab must stay open — closing it abandons the run.
+**Runs take several minutes.** Before the competitor review the pipeline reads
+the deck, extracts the profile, discovers competitors and gathers their detail
+(the detail calls run in parallel batches at `CI_RESEARCH_EFFORT`). The score,
+market map, whitespace, watchlist and positioning run after the analyst
+confirms the competitors; the last four run in parallel.
 
-To trade quality for speed, set `CI_EFFORT=medium` (roughly halves the time) or
-`CI_MODEL=claude-sonnet-5`.
+The run executes in a background thread, not in the browser session. The job id
+is in the page URL, so closing the tab and reopening the same link picks the
+run back up. In **email mode** ("skip the review and email me the finished
+report") the run goes all the way to an emailed PDF, Word and JSON report, and
+the visitor can leave as soon as it starts.
+
+To trade quality for speed, set `CI_EFFORT=medium` or `CI_MODEL=claude-sonnet-5-5`.
 
 **Storage is ephemeral.** Generated PDFs and JSON records are written to the
 container's disk and served to the browser as downloads. They do not survive a
@@ -168,7 +174,7 @@ pipeline stage and every model call's token usage.
 - **Set a spend limit in the Anthropic Console.** This is the only hard stop.
 - Keep `APP_PASSWORD` set. It is the difference between your key serving you and
   serving the internet.
-- `CI_EFFORT=medium` or `CI_MODEL=claude-sonnet-5` materially reduce per-run
+- `CI_EFFORT=medium` or `CI_MODEL=claude-sonnet-5-5` materially reduce per-run
   cost; both are environment variables, so changing them is a restart, not a
   redeploy.
 - Railway itself sleeps inactive services on the free tier. The first request

@@ -1,4 +1,4 @@
-# Competitive Intelligence One-Pager Generator
+# Competitive Landscape Analyzer
 # Python 3.10+ (developed and tested on 3.14)
 
 # --- Core data model ---------------------------------------------------------
@@ -11,6 +11,7 @@ python-pptx>=1.0          # PPTX slides, tables and speaker notes
 # --- Reporting ---------------------------------------------------------------
 reportlab>=4.2            # one-page PDF rendering
 pillow>=10.0              # favicon generation and the brand mark
+python-docx>=1.1          # editable Word version of the report
 
 # --- Model access ------------------------------------------------------------
 anthropic>=1.0,<2         # Messages API: structured outputs + server-side web search

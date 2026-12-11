@@ -646,6 +646,7 @@ def build_matrix(analysis: CompetitiveAnalysis, rows: int, template: bool = Fals
         matrix_rows.append(
             MatrixRow(
                 company=c.name,
+                detail=c.detail,
                 customer=c.target_customer,
                 product=c.core_product,
                 pricing=c.pricing,

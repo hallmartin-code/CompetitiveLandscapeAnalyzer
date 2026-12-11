@@ -38,7 +38,7 @@ from models.schemas import (
 )
 from reporting.pdf_generator import generate_pdf
 from reporting.record import write_record
-from research.competitor_discovery import discover
+from research.competitor_discovery import discover, verify_deck_mentions
 from research.competitor_enrichment import enrich
 from research.source_manager import SourceManager
 
@@ -73,8 +73,13 @@ def analyse(
     settings: Optional[Settings] = None,
     progress: Optional[ProgressFn] = None,
     client: Optional[LLMClient] = None,
+    through: str = "all",
 ) -> CompetitiveAnalysis:
     """Run every analytical stage. Returns a populated `CompetitiveAnalysis`.
+
+    `through="research"` stops after competitor discovery and enrichment, so
+    the app can show the competitor set for review sooner; `assess()` then
+    runs the remaining stages on whatever set the analyst keeps.
 
     Never raises for content problems. A fatal ingestion failure returns an
     analysis whose `diagnostics.errors` explains what went wrong, so the caller
@@ -127,47 +132,15 @@ def analyse(
         analysis.profile, client, sources, diagnostics, settings, extra_context=extra_context
     )
     competitors = competitor_classifier.select(competitors, diagnostics, settings)
+    verify_deck_mentions(competitors, ingestion.primary.as_text(), diagnostics)
 
     # -- 4. enrichment ------------------------------------------------------
     progress(4, total, _STEPS[3])
     competitors = enrich(competitors, analysis.profile, client, sources, diagnostics, settings)
     analysis.competitors = competitors
 
-    # -- 5/6. dimensions and score -----------------------------------------
-    progress(5, total, _STEPS[4])
-    analysis.dimensions, assessment = differentiation.assess_dimensions(
-        analysis.profile, competitors, client, diagnostics
-    )
-    progress(6, total, _STEPS[5])
-    analysis.score = differentiation.compute_score(
-        analysis.dimensions, analysis.profile, competitors, diagnostics, settings
-    )
-    analysis.assessment = assessment or analysis.score.explanation
-
-    # -- 7. market map ------------------------------------------------------
-    progress(7, total, _STEPS[6])
-    analysis.market_map = market_map_module.build(
-        analysis.profile, competitors, client, diagnostics
-    )
-
-    # -- 8. whitespace ------------------------------------------------------
-    progress(8, total, _STEPS[7])
-    analysis.whitespace = whitespace_module.analyse(
-        analysis.profile, competitors, client, diagnostics, settings
-    )
-
-    # -- 9. investor concerns ----------------------------------------------
-    progress(9, total, _STEPS[8])
-    analysis.concerns = investor_risks.identify(
-        analysis.profile, competitors, analysis.dimensions, analysis.score,
-        client, diagnostics, settings,
-    )
-
-    # -- 10. positioning ----------------------------------------------------
-    progress(10, total, _STEPS[9])
-    analysis.positioning = positioning_module.recommend(
-        analysis.profile, competitors, analysis.dimensions, analysis.score, client, diagnostics
-    )
+    if through != "research":
+        assess(analysis, client, settings, progress=progress, step_offset=4, total=total)
 
     diagnostics.note(sources.summary())
     if client.calls:
@@ -178,6 +151,58 @@ def analyse(
             + ", ".join(client.blocked_domains)
         )
 
+    return analysis
+
+
+def assess(
+    analysis: CompetitiveAnalysis,
+    client: Optional[LLMClient] = None,
+    settings: Optional[Settings] = None,
+    progress: Optional[ProgressFn] = None,
+    step_offset: int = 0,
+    total: Optional[int] = None,
+) -> CompetitiveAnalysis:
+    """Stages 5-10: everything that depends on the competitor set.
+
+    Dimensions and the score come first because the later stages read them.
+    Market map, whitespace, investor concerns and positioning are independent
+    of each other, so they run in parallel: four model calls in the time of
+    the slowest one.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    settings = settings or default_settings
+    client = client or LLMClient(settings)
+    progress = progress or _noop
+    total = total or len(_STEPS)
+    d = analysis.diagnostics
+    profile, competitors = analysis.profile, analysis.competitors
+
+    progress(step_offset + 1, total, _STEPS[4])
+    analysis.dimensions, assessment = differentiation.assess_dimensions(
+        profile, competitors, client, d
+    )
+    progress(step_offset + 2, total, _STEPS[5])
+    analysis.score = differentiation.compute_score(
+        analysis.dimensions, profile, competitors, d, settings
+    )
+    analysis.assessment = assessment or analysis.score.explanation
+
+    tasks = {
+        "market_map": lambda: market_map_module.build(profile, competitors, client, d),
+        "whitespace": lambda: whitespace_module.analyse(profile, competitors, client, d, settings),
+        "concerns": lambda: investor_risks.identify(
+            profile, competitors, analysis.dimensions, analysis.score, client, d, settings
+        ),
+        "positioning": lambda: positioning_module.recommend(
+            profile, competitors, analysis.dimensions, analysis.score, client, d
+        ),
+    }
+    with ThreadPoolExecutor(max_workers=max(1, min(4, settings.max_parallel_calls))) as pool:
+        futures = {name: pool.submit(fn) for name, fn in tasks.items()}
+        for i, name in enumerate(tasks):
+            progress(step_offset + 3 + i, total, _STEPS[6 + i])
+            setattr(analysis, name, futures[name].result())
     return analysis
 
 
@@ -197,11 +222,28 @@ def render(
     return pdf_path, json_path
 
 
+def render_docx(analysis: CompetitiveAnalysis, pdf_path: str | Path) -> Optional[Path]:
+    """Write the editable Word version next to the PDF. Call after `render`.
+
+    Best-effort: the PDF and JSON are the record, so a Word failure is
+    reported in the diagnostics rather than failing the run.
+    """
+    from reporting.docx_generator import generate_docx
+
+    try:
+        return generate_docx(analysis, Path(pdf_path).with_suffix(".docx"))
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.exception("Word export failed")
+        analysis.diagnostics.warn(f"The Word version could not be produced: {exc}")
+        return None
+
+
 def deliver(
     analysis: CompetitiveAnalysis,
     pdf_path: Optional[Path] = None,
     json_path: Optional[Path] = None,
     settings: Optional[Settings] = None,
+    docx_path: Optional[Path] = None,
 ) -> Tuple[bool, str]:
     """Email the finished report, if delivery is configured.
 
@@ -217,7 +259,9 @@ def deliver(
 
     from notifications.email_sender import send_report
 
-    return send_report(analysis, pdf_path, json_path, settings, analysis.diagnostics)
+    return send_report(
+        analysis, pdf_path, json_path, settings, analysis.diagnostics, docx_path=docx_path
+    )
 
 
 def run_analysis(

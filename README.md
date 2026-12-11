@@ -1,8 +1,9 @@
-# Competitive Intelligence One-Pager Generator
+# Competitive Landscape Analyzer
 
-Turns an investor pitch deck (PDF or PPTX) into a **one-page competitive
-intelligence report** for investors, plus a **structured JSON record** for the
-TEN Capital CRM.
+Reads an investor pitch deck (PDF or PPTX), discovers the company's competitors
+and lets the analyst confirm them, then produces a **one-page competitive
+intelligence report** (PDF, plus an editable Word version) and a **structured
+JSON record** for the TEN Capital CRM.
 
 It answers four questions an investor needs before a partner meeting:
 
@@ -317,13 +318,16 @@ environment variable — see [`.env.example`](.env.example). The most useful:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ANTHROPIC_API_KEY` | — | Model access; absent ⇒ heuristic mode |
-| `CI_MODEL` | `claude-opus-5` | This output informs investment decisions, so quality outranks per-run cost |
+| `CI_MODEL` | `claude-opus-5-5` | This output informs investment decisions, so quality outranks per-run cost |
 | `CI_EFFORT` | `high` | `low`–`max`; raise for complex markets, lower to cut cost |
 | `CI_MATRIX_ROWS` | `6` | Competitors in the one-page matrix (4–7) |
 | `CI_RESEARCH_ENABLED` | `true` | Operator gate; per-run consent still required |
 | `CI_SOURCE_ALLOWLIST` | curated list | Approved research domains |
 | `TEN_CRM_ENDPOINT` | unset | Unset ⇒ transmission is impossible |
-| `APP_PASSWORD` | unset | Gates the deployed UI; unset shows a public-instance warning |
+| `APP_PASSWORD` | unset | Gates the deployed UI; unset logs a server-side warning (not shown to visitors) |
+| `CI_RESEARCH_EFFORT` | `medium` | Effort for the competitor fact-gathering call, which is mostly web search |
+| `CI_ENRICHMENT_BATCH` | `4` | Competitors per fact-gathering call; batches run in parallel |
+| `CI_MAX_PARALLEL` | `4` | Most model calls one run keeps in flight at once |
 | `RESEND_API_KEY` | unset | Unset ⇒ no email is sent; everything else works unchanged |
 | `EMAIL_TO` | `Info@tencapital.group` | Comma-separated for several recipients |
 | `EMAIL_FROM` | `reports@tencapital.group` | Must be on a Resend-verified domain |

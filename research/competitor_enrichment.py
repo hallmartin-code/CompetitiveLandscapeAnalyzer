@@ -132,72 +132,106 @@ def enrich(
             "fields are reported as undisclosed unless already established."
         )
 
-    listing = "\n".join(
-        f"- {c.name} [{c.category.value}] — {c.core_product[:90]}" for c in competitors
-    )
-
-    prompt = (
-        "Gather verifiable factual detail on each competitor listed below. This supports "
-        "an investment diligence report, so an unsupported number is worse than no number.\n\n"
-        "ABSOLUTE RULES\n"
-        "- Never invent or estimate revenue, funding, pricing, customer counts, user counts, "
-        "valuations, market share or partnerships.\n"
-        "- If a value is not established, output exactly 'Not publicly disclosed'.\n"
-        "- For qualitative fields that are unknown, output exactly 'Unknown'.\n"
-        "- Do not hedge ('approximately', 'around', 'reportedly'). Either you have the figure "
-        "from a source, or you output the sentinel.\n"
-        "- List investors only where you can name them specifically.\n"
-        "- For substitutes and generic alternatives (in-house staffing, outsourcing, "
-        "doing nothing), most fields will legitimately be sentinels. That is correct.\n\n"
-        + (
-            "Use web search to confirm values and record the supporting URL in source_urls. "
-            "A value with no source_urls entry must be one you are confident of from "
-            "well-established public record; otherwise use the sentinel.\n\n"
-            if use_search
-            else "You have no web search for this run. Report only values you are confident of "
-            "from well-established public record; use the sentinels for everything else.\n\n"
+    def _prompt(batch: List[Competitor]) -> str:
+        listing = "\n".join(
+            f"- {c.name}{f' ({c.detail[:80]})' if c.detail else ''} [{c.category.value}] "
+            f"— {c.core_product[:90]}"
+            for c in batch
         )
-        + f"Subject company for context: {profile.display_name()} — "
-        f"{profile.core_product.display('product not established')} "
-        f"targeting {profile.target_customer.display('customer not established')}.\n\n"
-        f"===== COMPETITORS =====\n{listing}\n===== END ====="
-    )
+        return (
+            "Gather verifiable factual detail on each competitor listed below. This supports "
+            "an investment diligence report, so an unsupported number is worse than no number.\n\n"
+            "ABSOLUTE RULES\n"
+            "- Never invent or estimate revenue, funding, pricing, customer counts, user counts, "
+            "valuations, market share or partnerships.\n"
+            "- If a value is not established, output exactly 'Not publicly disclosed'.\n"
+            "- For qualitative fields that are unknown, output exactly 'Unknown'.\n"
+            "- Do not hedge ('approximately', 'around', 'reportedly'). Either you have the figure "
+            "from a source, or you output the sentinel.\n"
+            "- Write money with a currency symbol and a K/M/B suffix, e.g. $210K, $3.0M.\n"
+            "- List investors only where you can name them specifically.\n"
+            "- For substitutes and generic alternatives (in-house staffing, outsourcing, "
+            "doing nothing), most fields will legitimately be sentinels. That is correct.\n\n"
+            + (
+                "Use web search to confirm values and record the supporting URL in source_urls. "
+                "A value with no source_urls entry must be one you are confident of from "
+                "well-established public record; otherwise use the sentinel.\n\n"
+                if use_search
+                else "You have no web search for this run. Report only values you are confident of "
+                "from well-established public record; use the sentinels for everything else.\n\n"
+            )
+            + f"Subject company for context: {profile.display_name()} — "
+            f"{profile.core_product.display('product not established')} "
+            f"targeting {profile.target_customer.display('customer not established')}.\n\n"
+            f"===== COMPETITORS =====\n{listing}\n===== END ====="
+        )
 
-    result, error = client.structured(
-        prompt,
-        EnrichmentResult,
-        label="competitor-enrichment",
-        max_tokens=20000,
-        web_search=use_search,
-        allowed_domains=sources.allowed_domains if use_search else None,
-        max_searches=10,
-    )
+    def _call(batch: List[Competitor]):
+        result, error = client.structured(
+            _prompt(batch),
+            EnrichmentResult,
+            label="competitor-enrichment",
+            max_tokens=20000,
+            web_search=use_search,
+            allowed_domains=sources.allowed_domains if use_search else None,
+            max_searches=6,
+            effort=settings.research_effort,
+        )
+        urls = list(client.last_search_urls) if use_search else []
+        return result, error, urls
 
-    if use_search:
-        sources.record_search_urls(client.last_search_urls)
+    # Small batches in parallel: one call covering every competitor runs its
+    # searches serially and was the slowest step before the review screen.
+    size = max(1, settings.enrichment_batch_size)
+    batches = [competitors[i:i + size] for i in range(0, len(competitors), size)]
+    if len(batches) == 1:
+        outcomes = [_call(batches[0])]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
 
-    if error or result is None:
+        with ThreadPoolExecutor(max_workers=max(1, settings.max_parallel_calls)) as pool:
+            outcomes = list(pool.map(_call, batches))
+
+    items: List[EnrichedCompetitor] = []
+    unresolved: List[str] = []
+    errors: List[str] = []
+    for result, error, urls in outcomes:
+        if use_search:
+            sources.record_search_urls(urls)
+        if error or result is None:
+            errors.append(str(error))
+            continue
+        diagnostics.llm_calls += 1
+        items.extend(result.competitors)
+        unresolved.extend(result.unresolved)
+
+    if errors and not items:
         diagnostics.warn(
-            f"Competitor enrichment failed: {error} "
+            f"Competitor enrichment failed: {errors[0]} "
             "Competitor financial and traction fields remain undisclosed."
         )
         return competitors
-
-    diagnostics.llm_calls += 1
+    if errors:
+        diagnostics.warn(
+            f"{len(errors)} of {len(batches)} competitor detail batch(es) failed "
+            f"({errors[0]}); those competitors keep undisclosed fields."
+        )
 
     from analysis.competitor_classifier import canonical
     from models.schemas import Evidence, SourceType
 
     by_key = {canonical(c.name): c for c in competitors}
-    enriched_count = 0
+    enriched: set = set()
     unmatched: List[str] = []
 
-    for item in result.competitors:
+    for item in items:
         target = _match(item.name, by_key)
         if target is None:
             # A dropped record is a silent quality loss; record it instead.
             unmatched.append(item.name)
             continue
+        if id(target) in enriched:
+            continue  # a batch echoed a competitor another batch already covered
 
         for field in (
             "website", "headquarters", "founded_year", "pricing", "revenue", "traction",
@@ -222,11 +256,12 @@ def enrich(
 
         # Confidence only ever rises on corroboration, and only modestly.
         target.confidence = max(target.confidence, min(item.confidence, 0.9))
-        enriched_count += 1
+        enriched.add(id(target))
 
-    if result.unresolved:
+    enriched_count = len(enriched)
+    if unresolved:
         diagnostics.note(
-            "No reliable public detail found for: " + ", ".join(result.unresolved[:5])
+            "No reliable public detail found for: " + ", ".join(unresolved[:5])
         )
     if unmatched:
         diagnostics.warn(
