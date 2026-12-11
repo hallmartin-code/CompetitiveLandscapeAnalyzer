@@ -21,7 +21,6 @@ the job runs end to end and emails the report, and nobody needs to wait.
 
 from __future__ import annotations
 
-import dataclasses
 import html as html_lib
 import hmac
 import logging
@@ -127,8 +126,8 @@ def _require_access() -> None:
     st.markdown(
         '<div class="tc-card">'
         + theme.hero(
-            "Restricted",
-            'Competitive Landscape Analyzer<span class="arrow">&rarr;</span>'
+            "Competitive Landscape Analyzer",
+            'Restricted<span class="arrow">&rarr;</span>'
             '<span class="to">Sign in</span>',
             "This instance is password protected.",
         )
@@ -309,18 +308,6 @@ if st.session_state.stage == "input":
             help="Sends the one-pager and the JSON record to the configured recipient. "
             "Untick to keep a particularly sensitive deck off email for this run.",
         )
-        allow_transmit = st.checkbox(
-            "Permit transmission to the TEN Capital CRM",
-            value=False,
-            help="Requires TEN_CRM_ENDPOINT to be configured. Off by default; "
-            "nothing leaves this machine unless you enable it.",
-        )
-        consent_given = st.checkbox(
-            "I confirm I am authorised to analyse this material", value=False
-        )
-        ca, cb = st.columns(2)
-        analyst_name = ca.text_input("Analyst name (optional)")
-        analyst_email = cb.text_input("Analyst email (optional)")
 
     with right:
         st.markdown("#### 4 · Company details")
@@ -351,7 +338,9 @@ if st.session_state.stage == "input":
         format_func=lambda m: (
             "Review the competitors before the report is written (keep this page open)"
             if m == "review"
-            else "Skip the review and email me the finished report (you can close this page)"
+            else "Skip the review and email the finished report to "
+            + ", ".join(settings.email_to)
+            + " (you can close this page)"
         ),
         index=0,
         disabled=not settings.email_configured,
@@ -362,9 +351,7 @@ if st.session_state.stage == "input":
     if not settings.email_configured:
         run_mode = "review"
 
-    ready = deck is not None and consent_given
-    if not consent_given:
-        st.info("Confirm authorisation above to enable report generation.")
+    ready = deck is not None
 
     if st.button(
         "Analyze competitive landscape",
@@ -383,11 +370,8 @@ if st.session_state.stage == "input":
                 support_paths.append(p)
 
         consent = Consent().grant(public_research=allow_research)
-        consent.external_transmission_permitted = allow_transmit
 
         user = UserInputs(
-            user_name=analyst_name or None,
-            user_email=analyst_email or None,
             company_name=company_name or None,
             website=website or None,
             sector=sector or None,
@@ -405,15 +389,8 @@ if st.session_state.stage == "input":
             source_urls=[u.strip() for u in (urls_raw or "").splitlines() if u.strip()],
         )
 
-        delivery_settings = settings
-        if run_mode == "email" and analyst_email and "@" in analyst_email:
-            # The analyst asked to be emailed: add them to the firm's copy.
-            delivery_settings = dataclasses.replace(
-                settings, email_to=list(settings.email_to) + [analyst_email.strip()]
-            )
-
         job = jobs.start(
-            run_mode, deck_path, user, consent, support_paths, settings, delivery_settings
+            run_mode, deck_path, user, consent, support_paths, settings
         )
         st.session_state.job_id = job.id
         st.query_params["job"] = job.id
@@ -726,7 +703,7 @@ if st.session_state.stage == "report":
     st.divider()
     st.markdown("### Deliverables")
     docx_path = st.session_state.get("docx_path")
-    c1, c2, c3, c4, c5 = st.columns(5)
+    c1, c2, c3, c4 = st.columns(4)
     with c1:
         st.download_button(
             "Download one-page PDF",
@@ -771,17 +748,6 @@ if st.session_state.stage == "report":
             )
             st.session_state.delivery = (sent, message)
             (st.success if sent else st.error)(_md(message))
-    with c5:
-        if analysis.consent.external_transmission_permitted:
-            if st.button("Send to CRM", use_container_width=True):
-                from reporting.record import transmit
-
-                sent, message = transmit(analysis, settings)
-                (st.success if sent else st.error)(_md(message))
-        else:
-            st.button(
-                "Send to CRM (not authorised)", disabled=True, use_container_width=True
-            )
 
     if st.session_state.get("all_competitors") and st.button("← Back to competitor selection"):
         st.session_state.stage = "review"
